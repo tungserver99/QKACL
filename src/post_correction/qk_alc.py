@@ -177,6 +177,25 @@ class QKLatticeCorrector:
         self._opt = []
         self._Xe = None
 
+    @torch.no_grad()
+    def writeback_objectives(self, x_fn, geom, cos, sin, Wq_fp, bq, Wk_fp, bk,
+                             Wk_hat, before, after):
+        """Measure actual dtype-rounded Q weights on the sampled acceptance rows."""
+        if not self.last_accept_queries:
+            return None
+        jb = ja = None
+        count = 0
+        for i, tq in enumerate(self.last_accept_queries):
+            x = x_fn(i).to(before.device, before.dtype)
+            sc = build_seq_cache(x, cos[:len(x)], sin[:len(x)], geom, Wq_fp, bq,
+                                 Wk_fp, bk, Wk_hat, tq.to(x.device))
+            b = compute_seq_stats(sc, before, bq, geom)["J"].sum(1)
+            a = compute_seq_stats(sc, after, bq, geom)["J"].sum(1)
+            jb = b if jb is None else jb + b
+            ja = a if ja is None else ja + a
+            count += tq.numel()
+        return {"before": (jb / count).tolist(), "after": (ja / count).tolist()}
+
     # ------------------------------------------------------------------ helpers
     def _sample(self, T: int, n: int, n_sub: Optional[int], seed: int):
         g = torch.Generator().manual_seed(int(seed))

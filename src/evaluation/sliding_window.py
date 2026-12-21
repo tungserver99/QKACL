@@ -12,9 +12,25 @@ from typing import Dict
 from src.io_utils import dump_json
 
 import torch
-from datasets import load_dataset
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
+
+
+def prediction_windows(input_ids, max_length: int, stride: int):
+    """Cover every next-token target once, with up to max_length context tokens."""
+    if max_length < 1 or not 1 <= stride <= max_length:
+        raise ValueError("require 1 <= stride <= max_length")
+    length = input_ids.shape[-1]
+    previous = 1
+    end = min(length, max_length + 1)
+    while previous < length:
+        begin = max(0, end - (max_length + 1))
+        chunk = input_ids[..., begin:end]
+        labels = chunk.clone()
+        labels[..., :max(0, previous - begin)] = -100
+        yield chunk, labels
+        previous = end
+        end = min(length, end + stride)
 
 
 class SlidingWindowEvaluator:
@@ -37,6 +53,7 @@ class SlidingWindowEvaluator:
         self.results: Dict[str, dict] = {}
 
     def load_wikitext2_test(self):
+        from datasets import load_dataset
         cache_file = self.cache_dir / f"wikitext2_test_seed{self.seed}.pkl"
         if cache_file.exists():
             with open(cache_file, "rb") as handle:
@@ -50,6 +67,7 @@ class SlidingWindowEvaluator:
         return result
 
     def load_c4_validation(self, n_samples: int = 500):
+        from datasets import load_dataset
         cache_file = self.cache_dir / f"c4_validation_n{n_samples}_seed{self.seed}.pkl"
         if cache_file.exists():
             with open(cache_file, "rb") as handle:
@@ -71,7 +89,7 @@ class SlidingWindowEvaluator:
     @torch.no_grad()
     def evaluate_sliding_window(self, model, tokenizer, texts):
         model.eval()
-        nlls = []
+        total_nll = 0.0
         total_tokens = 0
 
         for text in texts:
@@ -83,43 +101,23 @@ class SlidingWindowEvaluator:
                     bos_tensor = torch.tensor([[tokenizer.bos_token_id]], device=input_ids.device)
                     input_ids = torch.cat([bos_tensor, input_ids], dim=1)
 
-            if input_ids.size(1) > self.max_length * 200:
-                input_ids = input_ids[:, : self.max_length * 200]
-
             input_ids = input_ids.to(self.device)
             seq_len = input_ids.size(1)
             if seq_len < 2:
                 continue
 
-            prev_end_loc = 0
-            for begin_loc in tqdm(range(0, seq_len, self.stride), desc="Windows", leave=False):
-                end_loc = min(begin_loc + self.max_length, seq_len)
-                trg_len = end_loc - prev_end_loc
+            for chunk, labels in prediction_windows(input_ids, self.max_length, self.stride):
+                count = int((labels[..., 1:] != -100).sum())
+                if count:
+                    outputs = model(chunk, labels=labels)
+                    total_nll += float(outputs.loss) * count
+                    total_tokens += count
 
-                input_chunk = input_ids[:, begin_loc:end_loc]
-                target_chunk = input_chunk.clone()
-                if begin_loc > 0:
-                    target_chunk[:, :-trg_len] = -100
-
-                if target_chunk.size(1) == 0:
-                    break
-
-                outputs = model(input_chunk, labels=target_chunk)
-                neg_log_likelihood = outputs.loss * trg_len
-                nlls.append(neg_log_likelihood)
-                prev_end_loc = end_loc
-
-                if end_loc == seq_len:
-                    break
-
-            total_tokens += seq_len
-
-        if not nlls:
+        if not total_tokens:
             return None
-
-        total_nll = torch.stack(nlls).sum()
-        perplexity = torch.exp(total_nll / total_tokens).item()
-        return {"perplexity": perplexity, "total_tokens": total_tokens}
+        import math
+        return {"perplexity": math.exp(total_nll / total_tokens),
+                "total_tokens": total_tokens, "nll_sum": total_nll}
 
     def evaluate_model_on_dataset(self, model_path, model_name: str, texts, dataset_name: str):
         print(f"\nEvaluating {model_name} on {dataset_name}...")

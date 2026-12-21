@@ -28,6 +28,7 @@ from src.io_utils import dump_json
 from src.pipeline.sequential import PipelineConfig, SequentialPipeline, parse_layer_spec
 from src.post_correction.clc import CLCConfig, CLCCorrection
 from src.post_correction.qk_alc import QKALCConfig, QKLatticeCorrector
+from src.post_correction.k_alc import KALCConfig, KLatticeCorrector
 
 
 # ----------------------------------------------------------------------------- env / io
@@ -95,7 +96,7 @@ def build_parser():
     g.add_argument("--awq-max-rows", type=int, default=2048)
 
     g = ap.add_argument_group("CLC (original repo correction)")
-    g.add_argument("--clc-targets", choices=["none", "q", "all", "all_but_q"], default="none")
+    g.add_argument("--clc-targets", choices=["none", "q", "qk", "all", "all_but_q", "all_but_qk"], default="none")
     g.add_argument("--clc-knee-tolerance", type=float, default=0.0)
     g.add_argument("--clc-max-flip-percent", type=float, default=0.05)
     g.add_argument("--no-james-stein", action="store_true")
@@ -110,7 +111,7 @@ def build_parser():
     g.add_argument("--qk-queries-per-seq", type=int, default=256)
     g.add_argument("--qk-cov-queries-per-seq", type=int, default=32)
     g.add_argument("--qk-accept-queries-per-seq", type=int, default=32)
-    g.add_argument("--qk-strata", type=int, default=3)
+    g.add_argument("--qk-strata", type=int, default=1)
     g.add_argument("--qk-entropy-bins", type=int, default=64)
     g.add_argument("--qk-damping", type=float, default=0.01)
     g.add_argument("--qk-batch-init", type=int, default=64)
@@ -124,6 +125,16 @@ def build_parser():
     g.add_argument("--qk-head-chunk", type=int, default=8)
     g.add_argument("--qk-audit-every", type=int, default=0)
     g.add_argument("--exclude-first", type=int, default=1)
+    g.add_argument("--key-pass", action="store_true")
+    g.add_argument("--k-max-flip-percent", type=float, default=0.05)
+    g.add_argument("--k-moment-queries", type=int, default=32)
+    g.add_argument("--k-batch-init", type=int, default=16)
+    g.add_argument("--k-batch-max", type=int, default=64)
+    g.add_argument("--k-row-cap", type=int, default=1)
+    g.add_argument("--k-refresh-every", type=int, default=5)
+    g.add_argument("--k-max-rounds", type=int, default=200)
+    g.add_argument("--k-patience", type=int, default=8)
+    g.add_argument("--k-query-chunk", type=int, default=8)
 
     g = ap.add_argument_group("calibration / pipeline")
     g.add_argument("--calib-dataset", choices=["c4", "wikitext2"], default="c4")
@@ -145,12 +156,14 @@ def build_parser():
     g.add_argument("--c4-samples", type=int, default=500)
     g.add_argument("--ppl-stride", type=int, default=2048)
     g.add_argument("--ppl-max-length", type=int, default=2048)
+    g.add_argument("--ppl-contexts", type=int, nargs="+", default=None)
     g.add_argument("--eval-cache-dir", default="./data/cache/eval")
     g.add_argument("--lm-eval-tasks", nargs="*", default=[])
     g.add_argument("--lm-eval-batch-size", default="1")
     g.add_argument("--output-dir", default="./results")
     g.add_argument("--run-name", default=None)
     g.add_argument("--save-model", action="store_true")
+    g.add_argument("--managed-run", action="store_true", help=argparse.SUPPRESS)
     return ap
 
 
@@ -179,7 +192,7 @@ def summarize_layers(layers: list) -> dict:
     out["qk_peak_mem_gb"] = max(mems) if mems else None
     out["clc_flips_total"] = int(sum(v.get("clc_flips", 0) for l in layers for v in l["linears"].values()))
     out["pipeline_time_s"] = float(sum(l["time_s"] for l in layers))
-    for stage in ("diag_before", "diag_after"):
+    for stage in ("diag_before", "diag_after_q", "diag_after"):
         rows = [l[stage] for l in layers if stage in l]
         if not rows:
             continue
@@ -200,6 +213,23 @@ def summarize_layers(layers: list) -> dict:
     if ob:
         out["J_opt_before_sum"] = float(sum(ob))
         out["J_opt_after_sum"] = float(sum(oa))
+    keys = [l["key"] for l in layers if "key" in l]
+    out["key_flips_total"] = sum(k["flips_total"] for k in keys)
+    out["key_time_s"] = sum(k["time_total_s"] for k in keys)
+    out["q_flips_total"] = out["qk_flips_total"]
+    out["q_weight_count"] = sum(l["qk"].get("weight_count", 0) for l in layers if "qk" in l)
+    out["key_weight_count"] = sum(k.get("weight_count", 0) for k in keys)
+    out["q_flip_fraction"] = out["q_flips_total"] / out["q_weight_count"] if out["q_weight_count"] else None
+    out["key_flip_fraction"] = out["key_flips_total"] / out["key_weight_count"] if out["key_weight_count"] else None
+    out["correction_time_s"] = out["qk_time_s"] + out["key_time_s"]
+    out["correction_peak_mem_gb"] = max(
+        [m for m in [out["qk_peak_mem_gb"]] + [k["peak_mem_gb"] for k in keys] if m is not None],
+        default=None)
+    if keys:
+        for field in ("J_opt_before", "J_opt_after", "J_acc_before", "J_acc_after"):
+            out["key_" + field + "_sum"] = sum(sum(k[field]) for k in keys)
+        out["key_accepted"] = sum(k["accepted"] for k in keys)
+        out["key_rejected"] = sum(k["rejected"] for k in keys)
     return out
 
 
@@ -220,7 +250,8 @@ def main():
     cfg_dump = dict(vars(args))
     cfg_dump["run_name"] = run_name
     cfg_dump["resolved_model"] = model_ref
-    dump_json(out_dir / "config.json", cfg_dump)
+    if not args.managed_run:
+        dump_json(out_dir / "config.json", cfg_dump)
     print(f"[run] {run_name} -> {out_dir}")
 
     tok = AutoTokenizer.from_pretrained(model_ref, trust_remote_code=args.trust_remote_code, token=hf_token)
@@ -237,7 +268,16 @@ def main():
     model.eval()
     model.config.use_cache = False
 
-    summary = {"config": cfg_dump}
+    import platform
+    import subprocess
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        commit = None
+    summary = {"config": cfg_dump, "environment": {
+        "git_commit": commit, "python": platform.python_version(), "torch": torch.__version__,
+        "cuda": torch.version.cuda, "gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else None,
+    }}
     t_quant = time.time()
     if args.base != "none":
         calib = load_calibration_data(
@@ -301,7 +341,16 @@ def main():
             diag=args.diag,
             diag_head_chunk=args.diag_head_chunk,
         )
-        pipe = SequentialPipeline(model, pcfg, clc=clc, qk=qk, device=args.device)
+        pcfg.key_pass = args.key_pass
+        key = KLatticeCorrector(KALCConfig(
+            max_flip_percent=args.k_max_flip_percent, queries_per_seq=args.qk_queries_per_seq,
+            moment_queries_per_seq=args.k_moment_queries,
+            accept_queries_per_seq=args.qk_accept_queries_per_seq,
+            batch_init=args.k_batch_init, batch_max=args.k_batch_max, row_cap=args.k_row_cap,
+            refresh_every=args.k_refresh_every, max_rounds=args.k_max_rounds,
+            patience=args.k_patience, query_chunk=args.k_query_chunk, seed=args.seed,
+        )) if args.key_pass else None
+        pipe = SequentialPipeline(model, pcfg, clc=clc, qk=qk, device=args.device, key=key)
         layers = pipe.run(calib, diag_ids)
         dump_json(out_dir / "layers.json", layers)
         summary["layers"] = summarize_layers(layers)
@@ -316,8 +365,16 @@ def main():
             device=args.device, seed=args.seed, stride=args.ppl_stride,
             max_length=args.ppl_max_length, cache_dir=args.eval_cache_dir, hf_token=hf_token,
         )
-        ppl = {"wikitext2": ev.evaluate_sliding_window(model, tok, ev.load_wikitext2_test())}
-        print(f"[ppl] wikitext2 = {ppl['wikitext2']['perplexity']:.4f}")
+        texts = ev.load_wikitext2_test()
+        ppl = {}
+        for context in args.ppl_contexts or [args.ppl_max_length]:
+            ev.max_length = context
+            ev.stride = context if args.ppl_contexts else args.ppl_stride
+            result = ev.evaluate_sliding_window(model, tok, texts)
+            ppl[f"wikitext2_{context}"] = result
+            print(f"[ppl] wikitext2 context={context} {result}", flush=True)
+        if not args.ppl_contexts:
+            ppl["wikitext2"] = ppl[f"wikitext2_{args.ppl_max_length}"]
         if args.eval_c4:
             ppl["c4"] = ev.evaluate_sliding_window(model, tok, ev.load_c4_validation(n_samples=args.c4_samples))
             print(f"[ppl] c4 = {ppl['c4']['perplexity']:.4f}")

@@ -11,7 +11,9 @@ import re
 from pathlib import Path
 
 import torch
-from datasets import load_dataset
+def load_dataset(*args, **kwargs):
+    from datasets import load_dataset as load
+    return load(*args, **kwargs)
 
 
 def _normalize_cache_identity(value: object) -> str:

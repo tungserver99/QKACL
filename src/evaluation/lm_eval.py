@@ -104,7 +104,7 @@ class LMEvalHarnessRunner:
                 device=self.device,
                 batch_size=eval_batch_size,
                 num_fewshot=self.num_fewshot,
-                log_samples=False,
+                log_samples=True,
             )
         else:
             payload = evaluator.simple_evaluate(
@@ -114,7 +114,7 @@ class LMEvalHarnessRunner:
                 device=self.device,
                 batch_size=self.batch_size,
                 num_fewshot=self.num_fewshot,
-                log_samples=False,
+                log_samples=True,
             )
         safe_payload = self._make_json_safe(payload)
         self._write_raw_results(model_name, payload)

@@ -64,6 +64,8 @@ def collect(results_dir: Path):
             "kl_mq": (lay.get("diag_before") or {}).get("kl_mq"),
             "kl_qf": (lay.get("diag_before") or {}).get("kl_qf"),
             "qk_flips": lay.get("qk_flips_total"),
+            "q_flips": lay.get("q_flips_total"),
+            "key_flips": lay.get("key_flips_total"),
             "clc_flips": lay.get("clc_flips_total"),
             "J_acc": None,
             "qk_time_s": lay.get("qk_time_s"),
@@ -96,7 +98,13 @@ def main():
     ap.add_argument("--results-dir", required=True)
     ap.add_argument("--csv", default=None)
     args = ap.parse_args()
-    rows = collect(Path(args.results_dir))
+    root = Path(args.results_dir)
+    if any(root.glob("seed*/*/config.json")):
+        from run_w3_llama31 import write_reports
+        write_reports(root)
+        print((root / "summary.md").read_text(encoding="utf-8"))
+        return
+    rows = collect(root)
     if not rows:
         print("no summary.json found")
         return

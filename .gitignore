@@ -3,3 +3,12 @@
 .idea
 *.pyc
 __pycache__
+.pytest_cache/
+.env
+.env.*
+!.env.example
+results/
+data/cache/
+*.safetensors
+*.ckpt
+*.pt
