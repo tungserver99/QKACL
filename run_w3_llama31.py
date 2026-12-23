@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from functools import lru_cache
 import importlib.util
 import json
 import os
@@ -14,6 +15,8 @@ from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parent
 MODEL = "meta-llama/Llama-3.1-8B"
+LEGACY_COMMIT = "fd6973998670253f9cc092605363bfdeb285a978"
+K_CACHE_COMMIT = "6d65b284e16cec8c8a6850589878616594b704be"
 TASKS = ("arc_easy", "arc_challenge", "hellaswag", "piqa", "winogrande")
 METRICS = {"arc_easy": "acc", "arc_challenge": "acc_norm",
            "hellaswag": "acc_norm", "piqa": "acc", "winogrande": "acc"}
@@ -40,10 +43,40 @@ def read_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+@lru_cache(maxsize=16)
+def k_only_migration(old_commit, new_commit):
+    """Recognize the K-cache upgrade while retaining each result's original SHA."""
+    if old_commit not in (LEGACY_COMMIT, K_CACHE_COMMIT) or not new_commit:
+        return False
+    try:
+        ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", K_CACHE_COMMIT, new_commit],
+                                  cwd=ROOT, capture_output=True)
+        if ancestor.returncode:
+            return False
+        changes = subprocess.check_output(
+            ["git", "diff", "--name-only", old_commit, new_commit, "--"],
+            cwd=ROOT, text=True).splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    allowed = {"src/attention/k_stats.py", "src/post_correction/k_alc.py", "run_w3_llama31.py"}
+    return all(p in allowed or p.startswith("tests/") for p in changes)
+
+
+def compatible_config(old, new):
+    if old == new:
+        return True
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    a, b = old.get("git_commit"), new.get("git_commit")
+    return (bool(a and b) and {k: v for k, v in old.items() if k != "git_commit"}
+            == {k: v for k, v in new.items() if k != "git_commit"}
+            and k_only_migration(a, b))
+
+
 def arm_complete(folder, config):
     try:
         summary = read_json(folder / "summary.json")
-        return (read_json(folder / "config.json") == config
+        return (compatible_config(read_json(folder / "config.json"), config)
                 and summary.get("status") == "completed"
                 and has_metrics(summary)
                 and (folder / "layers.json").exists())
@@ -205,10 +238,12 @@ def main(argv=None):
                 old = read_json(folder / "config.json")
             except (OSError, ValueError):
                 old = None
-            if old and "arguments" in old and old != config:
+            if old and "arguments" in old and not compatible_config(old, config):
                 print(f"[conflict] {folder}; choose a new output root", flush=True)
                 failed = True
                 continue
+            if old and old.get("git_commit") != commit and compatible_config(old, config):
+                print(f"[rerun incomplete] {folder} from {old.get('git_commit')}", flush=True)
         folder.mkdir(parents=True, exist_ok=True)
         atomic_json(folder / "config.json", config)
         atomic_json(folder / "summary.json", {"status": "running"})
