@@ -1,4 +1,4 @@
-"""Key correction with exact, independent per-KV-group batch tests."""
+"""Key correction with cached, exact per-KV-group batch tests."""
 from __future__ import annotations
 
 import time
@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 
 import torch
 
-from src.attention.k_stats import k_group_statistics
+from src.attention.k_stats import KPassCache
 
 
 @dataclass
@@ -58,42 +58,24 @@ class KLatticeCorrector:
         if dt not in (torch.float32, torch.float64):
             raise ValueError("K-pass lattice must be FP32 or FP64")
         groups, h, d = geom.n_kv_heads, geom.head_dim, W.shape[1]
-        self.last_opt_queries, self.last_accept_queries = [], []
-        moments_pos = []
-        for i in range(n_opt):
-            T = opt_x(i).shape[0]
-            full, sub = self._positions(T, cfg.queries_per_seq, cfg.seed * 1_000_003 + i,
-                                        cfg.moment_queries_per_seq)
-            self.last_opt_queries.append(full.to(dev))
-            moments_pos.append(sub.to(dev))
-        for i in range(n_acc):
-            T = acc_x(i).shape[0]
-            self.last_accept_queries.append(self._positions(
-                T, cfg.accept_queries_per_seq, cfg.seed * 1_000_003 + 500_009 + i).to(dev))
-
-        def evaluate(weight, source, positions, moments=False):
-            total = 0
-            grad = diag = None
-            count = 0
-            for i, tq in enumerate(positions):
-                x = source(i).to(dev, dt)
-                j, g, hh = k_group_statistics(
-                    x, cos, sin, geom, Wq_fp, bq, Wk_fp, bk, Wq_hat,
-                    weight, tq, moments=moments, query_chunk=cfg.query_chunk)
-                total = total + j * tq.numel()
-                if moments:
-                    grad = (0 if grad is None else grad) + g * tq.numel()
-                    diag = (0 if diag is None else diag) + hh * tq.numel()
-                count += tq.numel()
-            return total / count, None if grad is None else grad / count, None if diag is None else diag / count
-
-        opt0, _, _ = evaluate(W, opt_x, self.last_opt_queries)
-        acc0, _, _ = evaluate(W, acc_x, self.last_accept_queries)
-        rounded_before = None
-        if writeback_dtype is not None:
-            rounded_before = evaluate(W.to(writeback_dtype).to(dt), acc_x, self.last_accept_queries)[0]
-        opt, acc = opt0.clone(), acc0.clone()
-        _, G, H = evaluate(W, opt_x, moments_pos, True)
+        # Pipeline calibration sequences have equal length within each split.
+        Topt, Tacc = opt_x(0).shape[0], acc_x(0).shape[0]
+        pairs = [self._positions(Topt, cfg.queries_per_seq, cfg.seed * 1_000_003 + i,
+                                 cfg.moment_queries_per_seq) for i in range(n_opt)]
+        self.last_opt_queries = [a.to(dev) for a, _ in pairs]
+        subset = [b.to(dev) for _, b in pairs]
+        self.last_accept_queries = [self._positions(
+            Tacc, cfg.accept_queries_per_seq, cfg.seed * 1_000_003 + 500_009 + i).to(dev)
+            for i in range(n_acc)]
+        common = dict(cos=cos, sin=sin, geom=geom, Wq=Wq_fp, bq=bq, Wk=Wk_fp, bk=bk,
+                      Wq_hat=Wq_hat, Wk_hat=W, device=dev, dtype=dt, query_chunk=cfg.query_chunk)
+        opt = KPassCache.build(opt_x, self.last_opt_queries, subset, **common)
+        acc = KPassCache.build(acc_x, self.last_accept_queries, None, **common)
+        del common
+        opt0, acc0 = opt.objective(), acc.objective()
+        rounded_before = None if writeback_dtype is None else acc.objective_with_dense_delta(
+            W.to(writeback_dtype).to(dt) - W)
+        G, H = opt.gradient_hessian(True)
         direction = torch.sign(lattice.pre - lattice.codes)
         direction = torch.where(direction == 0, 1, direction)
         target = lattice.codes + direction
@@ -102,92 +84,92 @@ class KLatticeCorrector:
         used, blocked = torch.zeros_like(valid), torch.zeros_like(valid)
         rows = torch.zeros(W.shape[0], dtype=torch.long, device=dev)
         budget = int(cfg.max_flip_percent * d)
-        size = [max(1, cfg.batch_init)] * groups
-        rejects = [0] * groups
-        done = [False] * groups
-        history = []
+        size = torch.full((groups,), max(1, cfg.batch_init), device=dev, dtype=torch.long)
+        rejects = torch.zeros_like(size)
+        done = torch.zeros(groups, device=dev, dtype=torch.bool)
+        cap = min(cfg.row_cap, d)
+        ranks = torch.arange(cap, device=dev)
+        kr = min(max(1, cfg.batch_max), h * cap)
+        batch_rank = torch.arange(kr, device=dev)[None]
+        group_ids = torch.arange(groups, device=dev)
+        history_tensors = []
         rounds = refreshes = 0
         for rnd in range(cfg.max_rounds if budget > 0 else 0):
             rounds = rnd + 1
             if rnd and rnd % cfg.refresh_every == 0:
-                _, G, _ = evaluate(W, opt_x, moments_pos, True)
+                G, _ = opt.gradient_hessian(False)
                 refreshes += 1
             score = step * G + 0.5 * step.square() * H
-            masks = torch.zeros_like(valid)
-            for group in range(groups):
-                if done[group]:
-                    continue
-                sl = slice(group * h, (group + 1) * h)
-                available = valid[sl] & ~used[sl] & ~blocked[sl] & (rows[sl, None] < budget)
-                scores = score[sl].masked_fill(~available | (score[sl] >= 0), torch.inf)
-                cap = min(cfg.row_cap, d)
-                vals, idx = scores.topk(cap, dim=1, largest=False)
-                vals = vals.masked_fill(torch.arange(cap, device=dev)[None] >=
-                                        (budget - rows[sl])[:, None], torch.inf)
-                n = min(size[group], vals.numel())
-                v, ix = vals.flatten().topk(n, largest=False)
-                rr = ix // cap
-                cc = idx[rr, ix % cap]
-                good = torch.isfinite(v)
-                masks[group * h + rr[good], cc[good]] = True
-                if not bool(good.any()):
-                    done[group] = True
-            if not bool(masks.any()):
+            available = valid & ~used & ~blocked & (rows[:, None] < budget)
+            score = score.masked_fill(~available | (score >= 0), torch.inf)
+            vals, cols = score.topk(cap, dim=1, largest=False)
+            vals = vals.masked_fill(ranks[None] >= (budget - rows)[:, None], torch.inf)
+            vals, idx = vals.reshape(groups, h * cap).topk(kr, dim=1, largest=False)
+            sel = torch.isfinite(vals) & (batch_rank < size[:, None]) & ~done[:, None]
+            rr = idx // cap + group_ids[:, None] * h
+            cc = cols.reshape(groups, h * cap).gather(1, idx)
+            nsel = sel.sum(1)
+            done |= nsel == 0
+            # One synchronization for sparse indices; selection and acceptance stay on GPU.
+            selected = sel.nonzero(as_tuple=False)
+            if selected.shape[0] == 0:
                 break
-            delta = torch.where(masks, step, 0)
-            opt_new, _, _ = evaluate(W + delta, opt_x, self.last_opt_queries)
-            acc_new, _, _ = evaluate(W + delta, acc_x, self.last_accept_queries)
-            pred = (delta * G + 0.5 * delta.square() * H).reshape(groups, -1).sum(1)
-            # G/H use the same sampled subset. Exact tests use the full opt set.
-            do = (opt_new < opt) & (acc_new < acc)
-            for group in range(groups):
-                sl = slice(group * h, (group + 1) * h)
-                count = int(masks[sl].sum())
-                if not count:
-                    continue
-                accepted = bool(do[group])
-                history.append({"round": rnd, "group": group, "n": count,
-                                "pred": float(pred[group]), "opt": float(opt_new[group] - opt[group]),
-                                "acc": float(acc_new[group] - acc[group]), "accepted": accepted})
-                if accepted:
-                    rejects[group] = 0
-                    size[group] = min(cfg.batch_max, size[group] * 2)
-                elif count == 1:
-                    blocked[sl] |= masks[sl]
-                    rejects[group] += 1
-                    done[group] = rejects[group] >= cfg.patience
-                else:
-                    size[group] = max(1, count // 2)
-            accepted_mask = masks & do.repeat_interleave(h)[:, None]
-            update = torch.where(accepted_mask, step, 0)
-            lattice.codes += torch.where(accepted_mask, direction, 0)
-            W += update
-            # Approximate gradient between exact refreshes. Acceptance is always exact.
-            G += H * update
-            used |= accepted_mask
-            rows += accepted_mask.sum(1)
-            opt = torch.where(do, opt_new, opt)
-            acc = torch.where(do, acc_new, acc)
+            gg, kk = selected.unbind(1)
+            active = torch.unique_consecutive(gg)
+            ri, ci = rr[gg, kk], cc[gg, kk]
+            values = step[ri, ci]
+            dopt = opt.delta(ri, ci, values, active)
+            dacc = acc.delta(ri, ci, values, active)
+            pred = torch.zeros(groups, device=dev, dtype=dt)
+            pred.scatter_add_(0, gg, values * G[ri, ci] + 0.5 * values.square() * H[ri, ci])
+            accept = (nsel > 0) & (dopt < 0) & (dacc < 0)
+            history_tensors.append(torch.stack((nsel.to(dt), pred, dopt, dacc, accept.to(dt)), dim=-1))
+            accepted_values = values * accept[gg].to(dt)
+            opt.apply(ri, ci, values, accept, active)
+            acc.apply(ri, ci, values, accept, active)
+            lattice.codes.index_put_((ri, ci), direction[ri, ci] * accept[gg].to(dt), accumulate=True)
+            W.index_put_((ri, ci), accepted_values, accumulate=True)
+            G[ri, ci] += H[ri, ci] * accepted_values
+            used[ri, ci] |= accept[gg]
+            single_reject = (~accept[gg]) & (nsel[gg] == 1)
+            blocked[ri, ci] |= single_reject
+            rows.scatter_add_(0, ri, accept[gg].long())
+            rejects = torch.where(accept, 0, rejects + ((nsel == 1) & ~accept).long())
+            size = torch.where(accept, (size * 2).clamp_max(max(1, cfg.batch_max)),
+                               torch.where(nsel > 1, (nsel // 2).clamp_min(1), size))
+            done |= rejects >= cfg.patience
+
+        opt1, acc1 = opt.objective(), acc.objective()
+        rounded_after = None if writeback_dtype is None else acc.objective_with_dense_delta(
+            W.to(writeback_dtype).to(dt) - W)
+        history = []
+        if history_tensors:
+            records = torch.stack(history_tensors).cpu().tolist()
+            for rnd, record in enumerate(records):
+                for group, (n, pred, op, ac, accepted) in enumerate(record):
+                    if n:
+                        history.append(dict(round=rnd, group=group, n=int(n), pred=pred,
+                                            opt=op, acc=ac, accepted=bool(accepted)))
         flips = rows.reshape(groups, h).sum(1)
-        rounded_after = None
-        if writeback_dtype is not None:
-            rounded_after = evaluate(W.to(writeback_dtype).to(dt), acc_x, self.last_accept_queries)[0]
-        pred = [v["pred"] for v in history]
-        actual = [v["opt"] for v in history]
+        a = [v["pred"] for v in history]
+        b = [v["opt"] for v in history]
         corr = None
-        if len(pred) > 2:
-            a, b = W.new_tensor(pred), W.new_tensor(actual)
-            if a.std() > 0 and b.std() > 0:
-                corr = float(torch.corrcoef(torch.stack((a, b)))[0, 1])
-        return {"config": asdict(cfg), "rounds": rounds, "refreshes": refreshes,
-                "budget_per_row": budget, "flips_total": int(flips.sum()),
-                "flips_per_group": flips.tolist(), "J_opt_before": opt0.tolist(),
-                "J_opt_after": opt.tolist(), "J_acc_before": acc0.tolist(),
-                "J_acc_after": acc.tolist(), "history": history,
-                "accepted": sum(v["accepted"] for v in history),
-                "rejected": sum(not v["accepted"] for v in history),
-                "pred_opt_pearson": corr, "time_total_s": time.perf_counter() - start,
-                "peak_mem_gb": torch.cuda.max_memory_allocated(dev) / 1e9 if dev.type == "cuda" else None,
-                "J_acc_writeback_before": None if rounded_before is None else rounded_before.tolist(),
-                "J_acc_writeback_after": None if rounded_after is None else rounded_after.tolist(),
-                "moment_note": "G/H on query subset; diagonal gradient updates between exact refreshes"}
+        if len(a) > 2:
+            aa, bb = torch.tensor(a, dtype=torch.float64), torch.tensor(b, dtype=torch.float64)
+            if aa.std() > 0 and bb.std() > 0:
+                corr = float(torch.corrcoef(torch.stack((aa, bb)))[0, 1])
+        result = {"config": asdict(cfg), "rounds": rounds, "refreshes": refreshes,
+                  "budget_per_row": budget, "flips_total": int(flips.sum()),
+                  "flips_per_group": flips.tolist(), "J_opt_before": opt0.tolist(),
+                  "J_opt_after": opt1.tolist(), "J_acc_before": acc0.tolist(),
+                  "J_acc_after": acc1.tolist(), "history": history,
+                  "accepted": sum(v["accepted"] for v in history),
+                  "rejected": sum(not v["accepted"] for v in history),
+                  "pred_opt_pearson": corr,
+                  "peak_mem_gb": torch.cuda.max_memory_allocated(dev) / 1e9 if dev.type == "cuda" else None,
+                  "J_acc_writeback_before": None if rounded_before is None else rounded_before.tolist(),
+                  "J_acc_writeback_after": None if rounded_after is None else rounded_after.tolist(),
+                  "moment_note": "G/H on query subset; diagonal gradient updates between exact refreshes"}
+        del opt, acc
+        result["time_total_s"] = time.perf_counter() - start
+        return result
