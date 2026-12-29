@@ -12,6 +12,15 @@
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:?Submit this job from the QKACL repository root}"
 export QKACL_MODEL_PATH=/scratch_f/g26a0039/hf_models/llama31-8b
+export QKACL_SCRATCH_ROOT=/scratch_f/g26a0039/QKACL
+export QKACL_OUTPUT_ROOT="$QKACL_SCRATCH_ROOT/results/llama31_8b_w3g128"
+export QKACL_CACHE_ROOT="$QKACL_SCRATCH_ROOT/cache"
+export QKACL_C4_TRAIN_FILE="$QKACL_SCRATCH_ROOT/datasets/c4-train.00000-of-01024.json.gz"
+
+mkdir -p "$QKACL_OUTPUT_ROOT" "$QKACL_CACHE_ROOT" "$(dirname "$QKACL_C4_TRAIN_FILE")"
+if [[ ! -d "$QKACL_OUTPUT_ROOT/seed42" && -d "$SLURM_SUBMIT_DIR/results/llama31_8b_w3g128" ]]; then
+    cp -a "$SLURM_SUBMIT_DIR/results/llama31_8b_w3g128/." "$QKACL_OUTPUT_ROOT/"
+fi
 
 echo "[job] host=$(hostname) job=${SLURM_JOB_ID:-unknown}"
 bash run.sh

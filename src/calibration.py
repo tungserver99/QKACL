@@ -5,6 +5,7 @@ Calibration data loaders reused from the original experimental scripts.
 from __future__ import annotations
 
 import hashlib
+import os
 import pickle
 import random
 import re
@@ -177,7 +178,10 @@ def get_c4_calibration_data(
         return legacy_cached
 
     random.seed(seed)
-    url = "https://huggingface.co/datasets/allenai/c4/resolve/main/en/c4-train.00000-of-01024.json.gz"
+    url = os.environ.get(
+        "QKACL_C4_TRAIN_FILE",
+        "https://huggingface.co/datasets/allenai/c4/resolve/main/en/c4-train.00000-of-01024.json.gz",
+    )
     traindata = load_dataset(
         "json",
         data_files={"train": url},

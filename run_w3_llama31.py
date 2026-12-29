@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent
 MODEL = "meta-llama/Llama-3.1-8B"
 LEGACY_COMMIT = "fd6973998670253f9cc092605363bfdeb285a978"
 K_CACHE_COMMIT = "6d65b284e16cec8c8a6850589878616594b704be"
+PRE_SCRATCH_COMMIT = "3cf11064988608d5873b0855e2f7898d4af41121"
 TASKS = ("arc_easy", "arc_challenge", "hellaswag", "piqa", "winogrande")
 METRICS = {"arc_easy": "acc", "arc_challenge": "acc_norm",
            "hellaswag": "acc_norm", "piqa": "acc", "winogrande": "acc"}
@@ -46,7 +47,7 @@ def read_json(path):
 @lru_cache(maxsize=16)
 def k_only_migration(old_commit, new_commit):
     """Recognize the K-cache upgrade while retaining each result's original SHA."""
-    if old_commit not in (LEGACY_COMMIT, K_CACHE_COMMIT) or not new_commit:
+    if old_commit not in (LEGACY_COMMIT, K_CACHE_COMMIT, PRE_SCRATCH_COMMIT) or not new_commit:
         return False
     try:
         ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", K_CACHE_COMMIT, new_commit],
@@ -58,9 +59,28 @@ def k_only_migration(old_commit, new_commit):
             cwd=ROOT, text=True).splitlines()
     except (OSError, subprocess.CalledProcessError):
         return False
-    allowed = {"src/attention/k_stats.py", "src/post_correction/k_alc.py", "run_w3_llama31.py",
-               "run_w3_llama31.sbatch", "README.md", ".gitignore"}
+    allowed = {"src/attention/k_stats.py", "src/post_correction/k_alc.py", "src/calibration.py",
+               "run_w3_llama31.py", "run_w3_llama31.sbatch", "README.md", ".gitignore"}
     return all(p in allowed or p.startswith("tests/") for p in changes)
+
+
+def comparable_config(config):
+    result = {key: value for key, value in config.items()}
+    args = result.get("arguments")
+    if isinstance(args, list):
+        ignored = {"--output-dir", "--calib-cache-dir", "--eval-cache-dir"}
+        normalized = []
+        skip_value = False
+        for value in args:
+            if skip_value:
+                skip_value = False
+                continue
+            if value in ignored:
+                skip_value = True
+                continue
+            normalized.append(value)
+        result["arguments"] = normalized
+    return result
 
 
 def compatible_config(old, new):
@@ -69,8 +89,8 @@ def compatible_config(old, new):
     if not isinstance(old, dict) or not isinstance(new, dict):
         return False
     a, b = old.get("git_commit"), new.get("git_commit")
-    return (bool(a and b) and {k: v for k, v in old.items() if k != "git_commit"}
-            == {k: v for k, v in new.items() if k != "git_commit"}
+    return (bool(a and b) and comparable_config({k: v for k, v in old.items() if k != "git_commit"})
+            == comparable_config({k: v for k, v in new.items() if k != "git_commit"})
             and k_only_migration(a, b))
 
 
@@ -147,6 +167,7 @@ def write_reports(root, folders=None):
 
 def command_for(model, seed, base, arm, folder):
     clc, q, k = ARMS.get(arm, ("none", False, False))
+    cache_root = Path(os.getenv("QKACL_CACHE_ROOT", ROOT / "data/cache"))
     cmd = [sys.executable, "-u", str(ROOT / "run_qk.py"), "--model-path", model,
            "--base", "none" if arm == "fp" else base, "--bits", "3", "--group-size", "128",
            "--dtype", "bf16", "--device", "cuda", "--seed", str(seed),
@@ -159,6 +180,8 @@ def command_for(model, seed, base, arm, folder):
            "--calib-dataset", "c4", "--n-calib", "128", "--calib-seqlen", "2048",
            "--inps-device", "cpu", "--diag", "--diag-seqs", "8", "--diag-seqlen", "2048",
            "--ppl-contexts", "2048", "8192", "--lm-eval-tasks", *TASKS,
+           "--calib-cache-dir", str(cache_root / "calibration"),
+           "--eval-cache-dir", str(cache_root / "eval"),
            "--output-dir", str(folder.parent), "--run-name", folder.name, "--managed-run"]
     if k:
         cmd.append("--key-pass")
@@ -180,6 +203,9 @@ def preflight(model, root):
         raise RuntimeError("CUDA GPU is required for the default experiment.")
     if not torch.cuda.is_bf16_supported():
         raise RuntimeError("CUDA device must support BF16.")
+    c4_file = os.getenv("QKACL_C4_TRAIN_FILE")
+    if c4_file and not Path(c4_file).is_file():
+        raise RuntimeError(f"Staged C4 shard not found: {c4_file}")
     root.mkdir(parents=True, exist_ok=True)
     print(f"[preflight] GPU={torch.cuda.get_device_name()} free disk={shutil.disk_usage(root).free / 1e9:.1f} GB", flush=True)
     local = Path(model).expanduser()
@@ -224,7 +250,8 @@ def preflight(model, root):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-path", default=os.getenv("QKACL_MODEL_PATH", MODEL))
-    parser.add_argument("--output-root", type=Path, default=ROOT / "results/llama31_8b_w3g128")
+    parser.add_argument("--output-root", type=Path,
+                        default=Path(os.getenv("QKACL_OUTPUT_ROOT", ROOT / "results/llama31_8b_w3g128")))
     parser.add_argument("--seeds", type=int, nargs="+", default=[42])
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
