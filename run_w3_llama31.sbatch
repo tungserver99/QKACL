@@ -11,6 +11,7 @@
 
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:?Submit this job from the QKACL repository root}"
+export QKACL_MODEL_PATH=/scratch_f/g26a0039/hf_models/llama31-8b
 
 echo "[job] host=$(hostname) job=${SLURM_JOB_ID:-unknown}"
 bash run.sh
