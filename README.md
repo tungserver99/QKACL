@@ -10,7 +10,7 @@ Tại root repository, với môi trường đã có dependencies, CUDA BF16 và
 bash run.sh
 ```
 
-Trên cluster Slurm, submit từ root repository bằng `sbatch run_w3_llama31.sbatch`. Batch script xin 1 GPU, 4 CPU, 48 GB RAM, tối đa 3 ngày trên partition `gpu_container` của account `g26a0039`, rồi gọi đúng `bash run.sh`. Theo dõi output trong file `qkacl-<jobid>.out`. Nếu cluster đặt giới hạn tài nguyên khác, chỉnh các directive `#SBATCH` theo hướng dẫn của cluster trước khi submit.
+Trên cluster Slurm, submit từ root repository bằng `sbatch run_w3_llama31.sbatch`. Batch script xin 1 GPU, 4 CPU, 48 GB RAM, tối đa 3 ngày trên partition `gpu_container` của account `g26a0039`, rồi gọi đúng `bash run.sh`. Theo dõi output trong file `qkacl-<jobid>.out`. Nếu compute node không có internet, model đầy đủ phải nằm trong Hugging Face cache hoặc trên shared storage. Có thể đặt `QKACL_MODEL_PATH` trỏ tới thư mục model trước khi submit. Nếu cluster đặt giới hạn tài nguyên khác, chỉnh các directive `#SBATCH` theo hướng dẫn của cluster trước khi submit.
 
 Driver Python chạy FP/BF16 một lần, sau đó lần lượt các arm RTN và AWQ trên một GPU. Model mặc định là `meta-llama/Llama-3.1-8B`. Có thể truyền đường dẫn model local, danh sách seed hoặc output root cho driver qua CLI Python. Model gated cần quyền truy cập Hugging Face, có thể dùng `HF_TOKEN` hoặc thông tin đăng nhập Hugging Face đã lưu. Driver kiểm tra dependencies, GPU, quyền đọc model và dung lượng đĩa trước khi chạy. Nó không cài packages.
 

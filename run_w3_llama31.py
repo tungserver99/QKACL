@@ -58,7 +58,8 @@ def k_only_migration(old_commit, new_commit):
             cwd=ROOT, text=True).splitlines()
     except (OSError, subprocess.CalledProcessError):
         return False
-    allowed = {"src/attention/k_stats.py", "src/post_correction/k_alc.py", "run_w3_llama31.py"}
+    allowed = {"src/attention/k_stats.py", "src/post_correction/k_alc.py", "run_w3_llama31.py",
+               "run_w3_llama31.sbatch", "README.md", ".gitignore"}
     return all(p in allowed or p.startswith("tests/") for p in changes)
 
 
@@ -188,17 +189,41 @@ def preflight(model, root):
                                                 "pytorch_model.bin", "pytorch_model.bin.index.json")):
             raise RuntimeError("Local model directory lacks config or model weights.")
     else:
+        from huggingface_hub import snapshot_download
+        try:
+            cached = Path(snapshot_download(model, local_files_only=True))
+        except Exception:
+            cached = None
+        if cached is not None:
+            if not (cached / "config.json").is_file():
+                raise RuntimeError(f"Cached model snapshot is incomplete: {cached}")
+            weight_index = next((p for p in (cached / "model.safetensors.index.json",
+                                             cached / "pytorch_model.bin.index.json") if p.is_file()), None)
+            if weight_index is not None:
+                index = read_json(weight_index)
+                missing_weights = sorted({name for name in index.get("weight_map", {}).values()
+                                          if not (cached / name).is_file()})
+                if missing_weights:
+                    raise RuntimeError(f"Cached model snapshot lacks weight shards: {missing_weights}")
+            elif not any((cached / name).is_file() for name in
+                         ("model.safetensors", "pytorch_model.bin")):
+                raise RuntimeError(f"Cached model snapshot has no complete weight file: {cached}")
+            print(f"[preflight] using cached model snapshot {cached}", flush=True)
+            return
         from huggingface_hub import get_hf_file_metadata, hf_hub_url
         try:
             get_hf_file_metadata(hf_hub_url(model, "model.safetensors.index.json"),
                                  token=os.getenv("HF_TOKEN") or None)
         except Exception as exc:
-            raise RuntimeError("Cannot access model weights on Hugging Face. Check model access, HF_TOKEN and network.") from exc
+            raise RuntimeError(
+                "Model is not cached locally and the Hub is unreachable. Stage the complete model snapshot "
+                "on shared storage and pass its directory with --model-path, or enable Hub access."
+            ) from exc
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model-path", default=MODEL)
+    parser.add_argument("--model-path", default=os.getenv("QKACL_MODEL_PATH", MODEL))
     parser.add_argument("--output-root", type=Path, default=ROOT / "results/llama31_8b_w3g128")
     parser.add_argument("--seeds", type=int, nargs="+", default=[42])
     parser.add_argument("--dry-run", action="store_true")
