@@ -16,8 +16,11 @@ export QKACL_SCRATCH_ROOT=/scratch_f/g26a0039/QKACL
 export QKACL_OUTPUT_ROOT="$QKACL_SCRATCH_ROOT/results/llama31_8b_w3g128"
 export QKACL_CACHE_ROOT="$QKACL_SCRATCH_ROOT/cache"
 export QKACL_C4_TRAIN_FILE="$QKACL_SCRATCH_ROOT/datasets/c4-train.00000-of-01024.json.gz"
+export HF_HOME="$QKACL_SCRATCH_ROOT/huggingface"
+export HF_HUB_CACHE="$HF_HOME/hub"
+export HF_DATASETS_CACHE="$HF_HOME/datasets"
 
-mkdir -p "$QKACL_OUTPUT_ROOT" "$QKACL_CACHE_ROOT" "$(dirname "$QKACL_C4_TRAIN_FILE")"
+mkdir -p "$QKACL_OUTPUT_ROOT" "$QKACL_CACHE_ROOT" "$(dirname "$QKACL_C4_TRAIN_FILE")" "$HF_HOME"
 if [[ ! -d "$QKACL_OUTPUT_ROOT/seed42" && -d "$SLURM_SUBMIT_DIR/results/llama31_8b_w3g128" ]]; then
     cp -a "$SLURM_SUBMIT_DIR/results/llama31_8b_w3g128/." "$QKACL_OUTPUT_ROOT/"
 fi
